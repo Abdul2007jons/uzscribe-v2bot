@@ -243,6 +243,17 @@ def init_db() -> DBConn:
         )
         """
     )
+    c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS promo_claims (
+            promo_id TEXT,
+            user_id BIGINT,
+            credits INTEGER DEFAULT 0,
+            claimed_at TEXT,
+            PRIMARY KEY (promo_id, user_id)
+        )
+        """
+    )
     c.commit()
     print(f"[render] DB initialized: {'PostgreSQL (Neon)' if c.is_pg else 'SQLite (local)'}", flush=True)
     return c
@@ -250,7 +261,7 @@ def init_db() -> DBConn:
 
 DEFAULT_SETTINGS = {
     "free_daily_limit": str(FREE_DAILY_LIMIT),
-    "pdf_daily_limit": "0",
+    "pdf_daily_limit": "1",
     "pdf_credit_cost": "1",
     "pdf_enabled": "1",
     "pdf_notify_admin": "1",
@@ -282,7 +293,7 @@ def set_setting(conn: DBConn, key: str, value: str | int):
 def get_all_settings(conn: DBConn) -> dict[str, int]:
     return {
         "free_daily_limit": max(0, get_int_setting(conn, "free_daily_limit", FREE_DAILY_LIMIT)),
-        "pdf_daily_limit": max(0, get_int_setting(conn, "pdf_daily_limit", 0)),
+        "pdf_daily_limit": max(0, get_int_setting(conn, "pdf_daily_limit", 1)),
         "pdf_credit_cost": max(1, get_int_setting(conn, "pdf_credit_cost", 1)),
         "pdf_enabled": 1 if get_int_setting(conn, "pdf_enabled", 1) else 0,
         "pdf_notify_admin": 1 if get_int_setting(conn, "pdf_notify_admin", 1) else 0,
@@ -815,6 +826,9 @@ def format_admin_dashboard(conn: DBConn, today: str, active_pdf_count: int = 0) 
         f"• <code>/admin pdfblock &lt;id&gt;</code> | <code>/admin pdfunblock &lt;id&gt;</code>\n"
         f"• <code>/admin pdfs</code> | <code>/admin pdf &lt;log_id&gt;</code>\n"
         f"• <code>/admin limit &lt;n&gt;</code> | <code>/admin pdfcost &lt;n&gt;</code> | <code>/admin pdflimit &lt;n&gt;</code>\n"
+        f"• <code>/admin promo_test &lt;id&gt; &lt;cr&gt; | &lt;msg&gt;</code> — preview gift post\n"
+        f"• <code>/admin promo &lt;id&gt; &lt;cr&gt; | &lt;msg&gt;</code> — broadcast claimable gift\n"
+        f"• <code>/admin promo_stats &lt;id&gt;</code> — check how many claimed\n"
         f"• <code>/admin broadcast &lt;msg&gt;</code> | <code>/admin gift &lt;cr&gt; &lt;msg&gt;</code>"
     )
 
@@ -1444,6 +1458,58 @@ def bot_loop():
                     if ban_row and ban_row[0]:
                         SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Access restricted."}, timeout=10)
                         continue
+                if data.startswith("claim:"):
+                    cparts = data.split(":")
+                    if len(cparts) == 3 and cparts[1] and cparts[2].isdigit():
+                        promo_id = cparts[1][:40]
+                        credits = int(cparts[2])
+                        mid = cb["message"]["message_id"]
+                        already = conn.execute(
+                            "SELECT 1 FROM promo_claims WHERE promo_id = ? AND user_id = ?",
+                            (promo_id, cb_uid),
+                        ).fetchone()
+                        if already:
+                            SESSION.post(
+                                api(t, "answerCallbackQuery"),
+                                json={"callback_query_id": cb["id"], "text": "✅ You already claimed this gift!", "show_alert": True},
+                                timeout=10,
+                            )
+                        else:
+                            now_iso_c = now_uz().isoformat(timespec="seconds")
+                            conn.execute(
+                                "INSERT INTO promo_claims (promo_id, user_id, credits, claimed_at) VALUES (?, ?, ?, ?)",
+                                (promo_id, cb_uid, credits, now_iso_c),
+                            )
+                            conn.execute(
+                                "UPDATE users SET paid_credits = paid_credits + ?, last_active = ? WHERE user_id = ?",
+                                (credits, now_iso_c, cb_uid),
+                            )
+                            conn.commit()
+                            SESSION.post(
+                                api(t, "answerCallbackQuery"),
+                                json={"callback_query_id": cb["id"], "text": f"🎉 +{credits} free credits added to your balance!", "show_alert": True},
+                                timeout=10,
+                            )
+                            SESSION.post(
+                                api(t, "editMessageReplyMarkup"),
+                                json={
+                                    "chat_id": cid,
+                                    "message_id": mid,
+                                    "reply_markup": {
+                                        "inline_keyboard": [[{"text": f"✅ Claimed (+{credits} Credits)", "callback_data": f"claim:{promo_id}:{credits}"}]]
+                                    },
+                                },
+                                timeout=15,
+                            )
+                            send_msg(
+                                t,
+                                cid,
+                                f"🎉 <b>+{credits} free credits claimed!</b>\n\n"
+                                f"Try our new feature right now — just send any <b>.pdf</b> e-book to turn it into a chaptered MP3 audiobook! 📚🎧\n"
+                                f"Check your balance anytime with /balance.",
+                                parse_mode="HTML",
+                            )
+                    continue
                 if data.startswith("buy:") and data[4:] in PACKS:
                     SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"]}, timeout=10)
                     p = PACKS[data[4:]]
@@ -1839,6 +1905,57 @@ def bot_loop():
                 elif sub == "settings":
                     txt_s, kb_s = format_admin_settings(conn, active_pdf_users)
                     send_msg(t, cid, txt_s, kb_s, parse_mode="HTML")
+                elif sub in ("promo", "promo_test") and len(parts) >= 4 and parts[3].isdigit() and "|" in txt:
+                    promo_id = re.sub(r"[^A-Za-z0-9_-]+", "", parts[2])[:40] or "gift"
+                    credits = int(parts[3])
+                    pmsg = txt.split("|", 1)[1].strip()
+                    pkb = {
+                        "inline_keyboard": [
+                            [{"text": f"🎁 Claim {credits} Free Credits", "callback_data": f"claim:{promo_id}:{credits}"}]
+                        ]
+                    }
+                    if sub == "promo_test":
+                        send_msg(t, cid, pmsg, pkb, parse_mode="HTML")
+                        send_msg(t, cid, f"👀 <b>Preview above</b> (<code>promo_id={promo_id}</code>, <code>+{credits} credits</code>).\nSend <code>/admin promo {promo_id} {credits} | ...</code> when ready to broadcast to all users.", parse_mode="HTML")
+                    else:
+                        uids = [r[0] for r in conn.execute("SELECT user_id FROM users WHERE COALESCE(is_banned, 0) = 0 ORDER BY user_id ASC").fetchall()]
+                        ok_cnt, fail_cnt = 0, 0
+                        for target_id in uids:
+                            try:
+                                if send_msg(t, target_id, pmsg, pkb, parse_mode="HTML"):
+                                    ok_cnt += 1
+                                else:
+                                    fail_cnt += 1
+                            except Exception:
+                                fail_cnt += 1
+                        send_msg(
+                            t,
+                            cid,
+                            f"🎁 <b>Claimable Promo Broadcast Sent!</b>\n"
+                            f"• Promo ID: <code>{promo_id}</code> (+<code>{credits}</code> credits)\n"
+                            f"• Delivered: <code>{ok_cnt}</code> | Failed/blocked: <code>{fail_cnt}</code>\n"
+                            f"• Check claims anytime: <code>/admin promo_stats {promo_id}</code>",
+                            parse_mode="HTML",
+                        )
+                elif sub == "promo_stats":
+                    if len(parts) >= 3:
+                        pid_q = re.sub(r"[^A-Za-z0-9_-]+", "", parts[2])[:40]
+                        cnt, tot_cr = conn.execute(
+                            "SELECT COUNT(*), COALESCE(SUM(credits), 0) FROM promo_claims WHERE promo_id = ?",
+                            (pid_q,),
+                        ).fetchone()
+                        send_msg(t, cid, f"📊 <b>Promo Stats (<code>{pid_q}</code>):</b>\n• Claimed by: <code>{cnt}</code> user(s)\n• Total credits given: <code>{tot_cr}</code>", parse_mode="HTML")
+                    else:
+                        rows_ps = conn.execute(
+                            "SELECT promo_id, COUNT(*), COALESCE(SUM(credits), 0) FROM promo_claims GROUP BY promo_id ORDER BY COUNT(*) DESC"
+                        ).fetchall()
+                        if not rows_ps:
+                            send_msg(t, cid, "📊 <i>No promo claims yet.</i>", parse_mode="HTML")
+                        else:
+                            lines_ps = ["📊 <b>All Promo Campaigns:</b>"] + [
+                                f"• <code>{r[0]}</code>: <code>{r[1]}</code> claims (<code>{r[2]}</code> credits)" for r in rows_ps
+                            ]
+                            send_msg(t, cid, "\n".join(lines_ps), parse_mode="HTML")
                 elif sub == "broadcast" and len(txt.split(None, 2)) >= 3:
                     bmsg = txt.split(None, 2)[2].strip()
                     uids = [r[0] for r in conn.execute("SELECT user_id FROM users ORDER BY user_id ASC").fetchall()]
