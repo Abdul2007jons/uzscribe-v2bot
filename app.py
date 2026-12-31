@@ -191,18 +191,217 @@ def init_db() -> DBConn:
             total_uses INTEGER DEFAULT 0, stars_spent INTEGER DEFAULT 0,
             lang TEXT DEFAULT '', created_at TEXT,
             last_active TEXT, stt_uses INTEGER DEFAULT 0, tts_uses INTEGER DEFAULT 0,
-            pdf_uses INTEGER DEFAULT 0
+            pdf_uses INTEGER DEFAULT 0, is_banned INTEGER DEFAULT 0,
+            pdf_blocked INTEGER DEFAULT 0, pdf_free_date TEXT, pdf_free_used INTEGER DEFAULT 0
         )
         """
     )
-    for col_def in ("last_active TEXT", "stt_uses INTEGER DEFAULT 0", "tts_uses INTEGER DEFAULT 0", "pdf_uses INTEGER DEFAULT 0"):
+    for col_def in (
+        "last_active TEXT",
+        "stt_uses INTEGER DEFAULT 0",
+        "tts_uses INTEGER DEFAULT 0",
+        "pdf_uses INTEGER DEFAULT 0",
+        "is_banned INTEGER DEFAULT 0",
+        "pdf_blocked INTEGER DEFAULT 0",
+        "pdf_free_date TEXT",
+        "pdf_free_used INTEGER DEFAULT 0",
+    ):
         try:
             c.execute(f"ALTER TABLE users ADD COLUMN {col_def}")
         except Exception:
             pass
+    c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS bot_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+        """
+    )
+    pk_col = "SERIAL PRIMARY KEY" if c.is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    c.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS pdf_logs (
+            id {pk_col},
+            user_id BIGINT,
+            username TEXT,
+            first_name TEXT,
+            file_id TEXT,
+            file_name TEXT,
+            file_size INTEGER DEFAULT 0,
+            title TEXT,
+            author TEXT,
+            pages INTEGER DEFAULT 0,
+            chapters INTEGER DEFAULT 0,
+            words INTEGER DEFAULT 0,
+            lang TEXT DEFAULT '',
+            vibe TEXT DEFAULT '',
+            voice TEXT DEFAULT '',
+            status TEXT DEFAULT 'preview',
+            sent_parts INTEGER DEFAULT 0,
+            created_at TEXT
+        )
+        """
+    )
     c.commit()
     print(f"[render] DB initialized: {'PostgreSQL (Neon)' if c.is_pg else 'SQLite (local)'}", flush=True)
     return c
+
+
+DEFAULT_SETTINGS = {
+    "free_daily_limit": str(FREE_DAILY_LIMIT),
+    "pdf_daily_limit": "0",
+    "pdf_credit_cost": "1",
+    "pdf_enabled": "1",
+    "pdf_notify_admin": "1",
+}
+
+
+def get_setting(conn: DBConn, key: str) -> str:
+    row = conn.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
+    if row and row[0] is not None:
+        return str(row[0])
+    return DEFAULT_SETTINGS.get(key, "")
+
+
+def get_int_setting(conn: DBConn, key: str, default: int = 0) -> int:
+    try:
+        return int(get_setting(conn, key))
+    except (TypeError, ValueError):
+        return default
+
+
+def set_setting(conn: DBConn, key: str, value: str | int):
+    conn.execute(
+        "INSERT INTO bot_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, str(value)),
+    )
+    conn.commit()
+
+
+def get_all_settings(conn: DBConn) -> dict[str, int]:
+    return {
+        "free_daily_limit": max(0, get_int_setting(conn, "free_daily_limit", FREE_DAILY_LIMIT)),
+        "pdf_daily_limit": max(0, get_int_setting(conn, "pdf_daily_limit", 0)),
+        "pdf_credit_cost": max(1, get_int_setting(conn, "pdf_credit_cost", 1)),
+        "pdf_enabled": 1 if get_int_setting(conn, "pdf_enabled", 1) else 0,
+        "pdf_notify_admin": 1 if get_int_setting(conn, "pdf_notify_admin", 1) else 0,
+    }
+
+
+def log_pdf_upload(
+    conn: DBConn,
+    uid: int,
+    uname: str,
+    fname: str,
+    file_id: str,
+    file_name: str,
+    file_size: int,
+    book: "ExtractedBook",
+    lang: str,
+    vibe: str,
+) -> int:
+    now_iso = now_uz().isoformat(timespec="seconds")
+    params = (
+        uid,
+        uname or "",
+        fname or "",
+        file_id,
+        (file_name or "document.pdf")[:160],
+        int(file_size or 0),
+        (book.title or "")[:120],
+        (book.author or "")[:80],
+        int(book.total_pages or 0),
+        len(book.chapters),
+        int(book.total_words or 0),
+        lang or "",
+        vibe or "classic",
+        "",
+        "preview",
+        0,
+        now_iso,
+    )
+    sql = (
+        "INSERT INTO pdf_logs "
+        "(user_id, username, first_name, file_id, file_name, file_size, title, author, pages, chapters, words, lang, vibe, voice, status, sent_parts, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    if conn.is_pg:
+        row = conn.execute(sql + " RETURNING id", params).fetchone()
+        return int(row[0]) if row else 0
+    cur = conn.execute(sql, params)
+    conn.commit()
+    return int(cur.lastrowid or 0)
+
+
+def update_pdf_log(db_url: str, conn: DBConn | None, log_id: int, **fields):
+    if not log_id or not fields:
+        return
+    allowed = {"lang", "vibe", "voice", "status", "sent_parts"}
+    cols = [k for k in fields if k in allowed]
+    if not cols:
+        return
+    set_clause = ", ".join(f"{c} = ?" for c in cols)
+    params = tuple(fields[c] for c in cols) + (log_id,)
+    sql = f"UPDATE pdf_logs SET {set_clause} WHERE id = ?"
+    try:
+        if conn is not None:
+            conn.execute(sql, params)
+            conn.commit()
+        else:
+            tmp = DBConn(db_url)
+            try:
+                tmp.execute(sql, params)
+                tmp.commit()
+            finally:
+                try:
+                    if tmp._conn is not None:
+                        tmp._conn.close()
+                except Exception:
+                    pass
+    except Exception as e:
+        print(f"[render] update_pdf_log err: {e}", flush=True)
+
+
+def notify_admin_pdf(
+    t: str,
+    oid: int,
+    log_id: int,
+    uid: int,
+    uname: str,
+    fname: str,
+    file_name: str,
+    file_size: int,
+    book: "ExtractedBook",
+    lang: str,
+):
+    if not oid:
+        return
+    nick = f"@{html.escape(uname)}" if uname else "<i>no_nick</i>"
+    size_mb = file_size / (1024 * 1024) if file_size else 0.0
+    txt = (
+        f"📥 <b>New PDF Uploaded</b> (<code>#{log_id}</code>)\n"
+        f"👤 {nick} ({html.escape((fname or '')[:24])}) <code>{uid}</code>\n"
+        f"📄 <b>File:</b> {html.escape((file_name or 'document.pdf')[:80])} (<code>{size_mb:.1f} MB</code>)\n"
+        f"📖 <b>Title:</b> {html.escape(book.title[:80])}\n"
+        f"📊 <code>{book.total_pages}</code> pp | <code>{len(book.chapters)}</code> parts | <code>{book.total_words:,}</code> words | <code>{(lang or '?').upper()}</code>"
+    )
+    kb = {
+        "inline_keyboard": [
+            [
+                {"text": f"📥 Get PDF #{log_id}", "callback_data": f"adm:pdfget:{log_id}"},
+                {"text": "👤 Inspect User", "callback_data": f"adm:u:{uid}"},
+            ],
+            [
+                {"text": "📵 Block PDF", "callback_data": f"adm:pdfblk:{uid}"},
+                {"text": "📚 All PDFs", "callback_data": "adm:pdfs:1"},
+            ],
+        ]
+    }
+    try:
+        send_msg(t, oid, txt, kb, parse_mode="HTML")
+    except Exception as e:
+        print(f"[render] notify_admin_pdf err: {e}", flush=True)
 
 
 def send_msg(t: str, cid: int, txt: str, rm: dict | None = None, parse_mode: str = "Markdown") -> bool:
@@ -261,37 +460,57 @@ def tts_lang_kb() -> dict:
     }
 
 
-def consume_credit(conn: sqlite3.Connection, uid: int, today: str, kind: str = "stt") -> str | None:
+def consume_credit(conn: DBConn, uid: int, today: str, kind: str = "stt") -> str | None:
     row = conn.execute(
-        "SELECT free_date, free_used, paid_credits, pro_until FROM users WHERE user_id = ?",
+        "SELECT free_date, free_used, paid_credits, pro_until, pdf_free_date, COALESCE(pdf_free_used, 0) FROM users WHERE user_id = ?",
         (uid,),
     ).fetchone()
     if not row:
         return None
-    fdate, fu, pc, pu = row
+    fdate, fu, pc, pu, pfdate, pfu = row
     if fdate != today:
         fu = 0
         conn.execute("UPDATE users SET free_date = ?, free_used = 0 WHERE user_id = ?", (today, uid))
+    if pfdate != today:
+        pfu = 0
+        conn.execute("UPDATE users SET pdf_free_date = ?, pdf_free_used = 0 WHERE user_id = ?", (today, uid))
+
+    cfg = get_all_settings(conn)
+    daily_limit = cfg["free_daily_limit"]
+    cost = cfg["pdf_credit_cost"] if kind == "pdf" else 1
+    pdf_cap = cfg["pdf_daily_limit"]
+
     now_dt = now_uz()
     now_iso = now_dt.isoformat(timespec="seconds")
     pro = bool(pu and datetime.fromisoformat(pu) > now_dt)
     kind_col = {"tts": "tts_uses", "pdf": "pdf_uses"}.get(kind, "stt_uses")
+
+    can_use_free = (fu + cost) <= daily_limit
+    if kind == "pdf" and pdf_cap > 0 and pfu >= pdf_cap:
+        can_use_free = False
+
     if pro:
         conn.execute(
             f"UPDATE users SET total_uses = total_uses + 1, {kind_col} = COALESCE({kind_col}, 0) + 1, last_active = ? WHERE user_id = ?",
             (now_iso, uid),
         )
         tier = "pro"
-    elif fu < FREE_DAILY_LIMIT:
-        conn.execute(
-            f"UPDATE users SET free_used = free_used + 1, total_uses = total_uses + 1, {kind_col} = COALESCE({kind_col}, 0) + 1, last_active = ? WHERE user_id = ?",
-            (now_iso, uid),
-        )
+    elif can_use_free:
+        if kind == "pdf":
+            conn.execute(
+                f"UPDATE users SET free_used = free_used + ?, pdf_free_date = ?, pdf_free_used = COALESCE(pdf_free_used, 0) + 1, total_uses = total_uses + 1, {kind_col} = COALESCE({kind_col}, 0) + 1, last_active = ? WHERE user_id = ?",
+                (cost, today, now_iso, uid),
+            )
+        else:
+            conn.execute(
+                f"UPDATE users SET free_used = free_used + ?, total_uses = total_uses + 1, {kind_col} = COALESCE({kind_col}, 0) + 1, last_active = ? WHERE user_id = ?",
+                (cost, now_iso, uid),
+            )
         tier = "free"
-    elif pc > 0:
+    elif pc >= cost:
         conn.execute(
-            f"UPDATE users SET paid_credits = paid_credits - 1, total_uses = total_uses + 1, {kind_col} = COALESCE({kind_col}, 0) + 1, last_active = ? WHERE user_id = ?",
-            (now_iso, uid),
+            f"UPDATE users SET paid_credits = paid_credits - ?, total_uses = total_uses + 1, {kind_col} = COALESCE({kind_col}, 0) + 1, last_active = ? WHERE user_id = ?",
+            (cost, now_iso, uid),
         )
         tier = "paid"
     else:
@@ -522,7 +741,9 @@ def admin_dashboard_kb() -> dict:
     return {
         "inline_keyboard": [
             [{"text": "🏆 Top Users", "callback_data": "adm:top:1"}, {"text": "🆕 Newest Users", "callback_data": "adm:new:1"}],
-            [{"text": "📥 Export All CSV", "callback_data": "adm:csv"}, {"text": "🔄 Refresh", "callback_data": "adm:dash"}],
+            [{"text": "📚 PDFs Log", "callback_data": "adm:pdfs:1"}, {"text": "⚙️ Limits & Controls", "callback_data": "adm:settings"}],
+            [{"text": "📥 Users CSV", "callback_data": "adm:csv"}, {"text": "📥 PDFs CSV", "callback_data": "adm:pdfcsv"}],
+            [{"text": "🔄 Refresh", "callback_data": "adm:dash"}],
         ]
     }
 
@@ -541,7 +762,7 @@ def _format_uptime() -> str:
     return " ".join(parts)
 
 
-def format_admin_dashboard(conn: sqlite3.Connection, today: str) -> str:
+def format_admin_dashboard(conn: DBConn, today: str, active_pdf_count: int = 0) -> str:
     now_dt = now_uz()
     now_iso = now_dt.isoformat(timespec="seconds")
     uc, jc, stt_c, tts_c, pdf_c, sc, rc = conn.execute(
@@ -559,37 +780,48 @@ def format_admin_dashboard(conn: sqlite3.Connection, today: str) -> str:
         "SELECT COUNT(*) FROM users WHERE pro_until IS NOT NULL AND pro_until > ?",
         (now_iso,),
     ).fetchone()[0]
+    banned_cnt = conn.execute("SELECT COUNT(*) FROM users WHERE COALESCE(is_banned, 0) = 1").fetchone()[0]
+    pdf_logged = conn.execute("SELECT COUNT(*) FROM pdf_logs").fetchone()[0]
+    pdf_today = conn.execute(
+        "SELECT COUNT(*) FROM pdf_logs WHERE substr(COALESCE(created_at, ''), 1, 10) = ?",
+        (today,),
+    ).fetchone()[0]
     lang_rows = conn.execute(
         "SELECT COALESCE(NULLIF(lang, ''), 'unset'), COUNT(*) FROM users GROUP BY COALESCE(NULLIF(lang, ''), 'unset')"
     ).fetchall()
     lmap = dict(lang_rows)
 
+    cfg = get_all_settings(conn)
     db_label = "PostgreSQL (Persistent)" if getattr(conn, "is_pg", False) else "SQLite (Local)"
+    pdf_state = "✅ ON" if cfg["pdf_enabled"] else "⛔ PAUSED"
+    pdf_cap_txt = f"{cfg['pdf_daily_limit']}/day" if cfg["pdf_daily_limit"] > 0 else "shared"
 
     return (
         f"🛠 <b>Admin Dashboard</b>\n"
         f"🕒 <code>{now_dt.strftime('%Y-%m-%d %H:%M')} (UZT)</code> | ⏱ Uptime: <code>{_format_uptime()}</code>\n"
         f"🗄 <b>DB:</b> <code>{db_label}</code>\n\n"
-        f"👥 <b>Users:</b> <code>{uc}</code>\n"
-        f"• Active today: <code>{active_today}</code> | New today: <code>{new_today}</code>\n"
-        f"• Active Pro: <code>{pro_cnt}</code>\n\n"
+        f"👥 <b>Users:</b> <code>{uc}</code> (Banned: <code>{banned_cnt}</code>)\n"
+        f"• Active today: <code>{active_today}</code> | New today: <code>{new_today}</code> | Pro: <code>{pro_cnt}</code>\n\n"
         f"📊 <b>Usage &amp; Revenue:</b>\n"
         f"• Total jobs: <code>{jc}</code> (🎙 STT: <code>{stt_c}</code> | 🔊 TTS: <code>{tts_c}</code> | 📚 PDF: <code>{pdf_c}</code>)\n"
-        f"• Referrals: <code>{rc}</code>\n"
-        f"• Stars: <code>{sc}</code> (~<code>${sc * 0.013:.2f}</code>)\n\n"
+        f"• PDFs logged: <code>{pdf_logged}</code> (today: <code>{pdf_today}</code> | running now: <code>{active_pdf_count}</code>)\n"
+        f"• Referrals: <code>{rc}</code> | Stars: <code>{sc}</code> (~<code>${sc * 0.013:.2f}</code>)\n\n"
+        f"⚙️ <b>Active Limits:</b> Free <code>{cfg['free_daily_limit']}/day</code> | PDF Cost <code>{cfg['pdf_credit_cost']}</code> | PDF Cap <code>{pdf_cap_txt}</code> | PDFs {pdf_state}\n"
         f"🌍 <b>Languages:</b> 🇺🇿 <code>{lmap.get('uz', 0)}</code> | 🇷🇺 <code>{lmap.get('ru', 0)}</code> | 🇬🇧 <code>{lmap.get('en', 0)}</code> | ❓ <code>{lmap.get('unset', 0)}</code>\n\n"
-        f"⚙️ <b>Admin Commands:</b>\n"
-        f"• <code>/admin user &lt;id&gt;</code> — inspect user\n"
-        f"• <code>/admin add &lt;id&gt; &lt;credits&gt;</code> — add/remove credits\n"
-        f"• <code>/admin pro &lt;id&gt; &lt;days&gt;</code> — grant Pro days\n"
-        f"• <code>/admin broadcast &lt;msg&gt;</code> — message all users\n"
-        f"• <code>/admin gift &lt;credits&gt; &lt;msg&gt;</code> — broadcast &amp; gift delivered users\n"
-        f"• <code>/admin gift_ids &lt;credits&gt; &lt;id1,id2&gt; | &lt;msg&gt;</code> — recover &amp; gift IDs"
+        f"💻 <b>Admin Commands:</b>\n"
+        f"• <code>/admin user &lt;id&gt;</code> — inspect &amp; control user\n"
+        f"• <code>/admin add &lt;id&gt; &lt;credits&gt;</code> | <code>/admin pro &lt;id&gt; &lt;days&gt;</code>\n"
+        f"• <code>/admin ban &lt;id&gt;</code> | <code>/admin unban &lt;id&gt;</code>\n"
+        f"• <code>/admin pdfblock &lt;id&gt;</code> | <code>/admin pdfunblock &lt;id&gt;</code>\n"
+        f"• <code>/admin pdfs</code> | <code>/admin pdf &lt;log_id&gt;</code>\n"
+        f"• <code>/admin limit &lt;n&gt;</code> | <code>/admin pdfcost &lt;n&gt;</code> | <code>/admin pdflimit &lt;n&gt;</code>\n"
+        f"• <code>/admin broadcast &lt;msg&gt;</code> | <code>/admin gift &lt;cr&gt; &lt;msg&gt;</code>"
     )
 
 
-def format_admin_users_page(conn: sqlite3.Connection, today: str, sort: str = "top", page: int = 1, per_page: int = 10) -> tuple[str, dict]:
+def format_admin_users_page(conn: DBConn, today: str, sort: str = "top", page: int = 1, per_page: int = 10) -> tuple[str, dict]:
     now_iso = now_uz().isoformat(timespec="seconds")
+    daily_limit = get_int_setting(conn, "free_daily_limit", FREE_DAILY_LIMIT)
     total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
     pages = max(1, (total + per_page - 1) // per_page)
     page = max(1, min(page, pages))
@@ -603,7 +835,8 @@ def format_admin_users_page(conn: sqlite3.Connection, today: str, sort: str = "t
     rows = conn.execute(
         f"""
         SELECT user_id, username, first_name, lang, total_uses, COALESCE(stt_uses, 0), COALESCE(tts_uses, 0),
-               free_date, free_used, paid_credits, referrals, stars_spent, pro_until, created_at
+               COALESCE(pdf_uses, 0), free_date, free_used, paid_credits, referrals, stars_spent, pro_until,
+               created_at, COALESCE(is_banned, 0), COALESCE(pdf_blocked, 0)
         FROM users
         {order_sql}
         LIMIT ? OFFSET ?
@@ -616,16 +849,22 @@ def format_admin_users_page(conn: sqlite3.Connection, today: str, sort: str = "t
     if not rows:
         lines.append("<i>No users yet.</i>")
     for idx, r in enumerate(rows, offset + 1):
-        uid_, un_, fn_, lg_, tu_, stt_, tts_, fd_, fu_, pc_, rf_, st_, pu_, cr_ = r
+        uid_, un_, fn_, lg_, tu_, stt_, tts_, pdf_, fd_, fu_, pc_, rf_, st_, pu_, cr_, banned_, pblk_ = r
         nick = f"@{html.escape(un_)}" if un_ else "<i>no_nick</i>"
         name = html.escape((fn_ or "")[:20])
-        pro_tag = " <b>[PRO]</b>" if (pu_ and pu_ > now_iso) else ""
+        tags = ""
+        if pu_ and pu_ > now_iso:
+            tags += " <b>[PRO]</b>"
+        if banned_:
+            tags += " <b>[BANNED]</b>"
+        if pblk_:
+            tags += " <b>[NO-PDF]</b>"
         today_used = fu_ if fd_ == today else 0
         lang_tag = (lg_ or "—").upper()
         joined = (cr_ or "")[:10] or "—"
         lines.append(
-            f"<b>{idx}.</b> {nick} ({name}) <code>{uid_}</code>{pro_tag}\n"
-            f"   jobs:<code>{tu_}</code> (🎙{stt_}/🔊{tts_}) | today:<code>{today_used}/{FREE_DAILY_LIMIT}</code> | paid:<code>{pc_}</code> | ⭐<code>{st_}</code> | {lang_tag} | {joined}"
+            f"<b>{idx}.</b> {nick} ({name}) <code>{uid_}</code>{tags}\n"
+            f"   jobs:<code>{tu_}</code> (🎙{stt_}/🔊{tts_}/📚{pdf_}) | today:<code>{today_used}/{daily_limit}</code> | paid:<code>{pc_}</code> | ⭐<code>{st_}</code> | {lang_tag} | {joined}"
         )
 
     nav_row = []
@@ -647,50 +886,220 @@ def format_admin_users_page(conn: sqlite3.Connection, today: str, sort: str = "t
     return "\n".join(lines), kb
 
 
-def export_users_csv(conn: sqlite3.Connection) -> bytes:
+def export_users_csv(conn: DBConn) -> bytes:
     rows = conn.execute(
         """
         SELECT user_id, username, first_name, lang, total_uses, COALESCE(stt_uses, 0), COALESCE(tts_uses, 0),
-               free_date, free_used, paid_credits, pro_until, referrals, stars_spent, created_at, last_active
+               COALESCE(pdf_uses, 0), free_date, free_used, paid_credits, pro_until, referrals, stars_spent,
+               COALESCE(is_banned, 0), COALESCE(pdf_blocked, 0), created_at, last_active
         FROM users
         ORDER BY COALESCE(created_at, '') DESC, user_id ASC
         """
     ).fetchall()
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["user_id", "username", "first_name", "lang", "total_uses", "stt_uses", "tts_uses", "free_date", "free_used", "paid_credits", "pro_until", "referrals", "stars_spent", "created_at", "last_active"])
+    w.writerow(["user_id", "username", "first_name", "lang", "total_uses", "stt_uses", "tts_uses", "pdf_uses", "free_date", "free_used", "paid_credits", "pro_until", "referrals", "stars_spent", "is_banned", "pdf_blocked", "created_at", "last_active"])
     w.writerows(rows)
     return buf.getvalue().encode("utf-8")
 
 
-def format_admin_user_detail(conn: sqlite3.Connection, target_uid: int, today: str) -> str:
+def export_pdfs_csv(conn: DBConn) -> bytes:
+    rows = conn.execute(
+        """
+        SELECT id, user_id, username, first_name, file_name, file_size, title, author,
+               pages, chapters, words, lang, vibe, voice, status, sent_parts, created_at
+        FROM pdf_logs
+        ORDER BY id DESC
+        """
+    ).fetchall()
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "user_id", "username", "first_name", "file_name", "file_size", "title", "author", "pages", "chapters", "words", "lang", "vibe", "voice", "status", "sent_parts", "created_at"])
+    w.writerows(rows)
+    return buf.getvalue().encode("utf-8")
+
+
+def format_admin_pdfs_page(conn: DBConn, page: int = 1, per_page: int = 6, user_id: int | None = None) -> tuple[str, dict]:
+    if user_id is not None:
+        total = conn.execute("SELECT COUNT(*) FROM pdf_logs WHERE user_id = ?", (user_id,)).fetchone()[0]
+    else:
+        total = conn.execute("SELECT COUNT(*) FROM pdf_logs").fetchone()[0]
+    pages = max(1, (total + per_page - 1) // per_page)
+    page = max(1, min(page, pages))
+    offset = (page - 1) * per_page
+
+    if user_id is not None:
+        rows = conn.execute(
+            """
+            SELECT id, user_id, username, first_name, file_name, file_size, title, pages, chapters, words, lang, vibe, status, sent_parts, created_at
+            FROM pdf_logs
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (user_id, per_page, offset),
+        ).fetchall()
+        header = f"📚 <b>PDFs for User <code>{user_id}</code></b> — Page <code>{page}/{pages}</code> (Total: <code>{total}</code>)\n"
+        cb_prefix = f"adm:updfs:{user_id}"
+    else:
+        rows = conn.execute(
+            """
+            SELECT id, user_id, username, first_name, file_name, file_size, title, pages, chapters, words, lang, vibe, status, sent_parts, created_at
+            FROM pdf_logs
+            ORDER BY id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (per_page, offset),
+        ).fetchall()
+        header = f"📚 <b>PDFs Sent by Users</b> — Page <code>{page}/{pages}</code> (Total: <code>{total}</code>)\n"
+        cb_prefix = "adm:pdfs"
+
+    status_icons = {
+        "preview": "👀",
+        "generating": "🔄",
+        "completed": "✅",
+        "cancelled": "⏹",
+        "failed": "❌",
+        "error": "❌",
+    }
+    lines = [header]
+    dl_buttons: list[dict] = []
+    if not rows:
+        lines.append("<i>No PDFs logged yet.</i>")
+    for r in rows:
+        lid, uid_, un_, fn_, fname_, fsize_, title_, pg_, ch_, wd_, lg_, vb_, st_, sp_, cr_ = r
+        nick = f"@{html.escape(un_)}" if un_ else html.escape((fn_ or "user")[:16])
+        icon = status_icons.get(st_ or "", "📄")
+        size_mb = (fsize_ or 0) / (1024 * 1024)
+        ts = (cr_ or "")[:16].replace("T", " ")
+        label = html.escape((fname_ or title_ or "document.pdf")[:48])
+        lines.append(
+            f"<b>#{lid}</b> {icon} <b>{label}</b>\n"
+            f"   👤 {nick} (<code>{uid_}</code>) | <code>{pg_}p</code> • <code>{wd_:,}w</code> • <code>{size_mb:.1f}MB</code> • <code>{(lg_ or '?').upper()}</code>\n"
+            f"   📌 <code>{st_}</code> ({sp_}/{ch_} parts) | 🕒 <code>{ts}</code>"
+        )
+        dl_buttons.append({"text": f"📥 #{lid}", "callback_data": f"adm:pdfget:{lid}"})
+
+    kb_rows: list[list[dict]] = []
+    for i in range(0, len(dl_buttons), 3):
+        kb_rows.append(dl_buttons[i : i + 3])
+
+    nav_row = []
+    if page > 1:
+        nav_row.append({"text": "⬅️ Prev", "callback_data": f"{cb_prefix}:{page - 1}"})
+    nav_row.append({"text": f"📄 {page}/{pages}", "callback_data": f"{cb_prefix}:{page}"})
+    if page < pages:
+        nav_row.append({"text": "Next ➡️", "callback_data": f"{cb_prefix}:{page + 1}"})
+    kb_rows.append(nav_row)
+
+    if user_id is not None:
+        kb_rows.append([
+            {"text": "👤 Back to User", "callback_data": f"adm:u:{user_id}"},
+            {"text": "📚 All PDFs", "callback_data": "adm:pdfs:1"},
+        ])
+    else:
+        kb_rows.append([
+            {"text": "📥 Export PDFs CSV", "callback_data": "adm:pdfcsv"},
+            {"text": "⬅️ Dashboard", "callback_data": "adm:dash"},
+        ])
+
+    return "\n".join(lines), {"inline_keyboard": kb_rows}
+
+
+def format_admin_settings(conn: DBConn, active_pdf_users: dict[int, threading.Event]) -> tuple[str, dict]:
+    cfg = get_all_settings(conn)
+    pdf_cap_txt = f"{cfg['pdf_daily_limit']} free PDF(s)/day" if cfg["pdf_daily_limit"] > 0 else "Shared with free daily limit"
+    active_list = ", ".join(f"<code>{u}</code>" for u in sorted(active_pdf_users.keys())) or "<i>none</i>"
+    txt = (
+        f"⚙️ <b>Limits &amp; Bot Controls</b>\n\n"
+        f"• <b>Free Daily Limit:</b> <code>{cfg['free_daily_limit']}</code> credits/day (resets 00:00 UZT)\n"
+        f"• <b>PDF Credit Cost:</b> <code>{cfg['pdf_credit_cost']}</code> credit(s) per PDF audiobook\n"
+        f"• <b>Free PDF Daily Cap:</b> <code>{pdf_cap_txt}</code>\n"
+        f"• <b>PDF Feature:</b> {'✅ Enabled' if cfg['pdf_enabled'] else '⛔ Paused for users'}\n"
+        f"• <b>Admin PDF Alerts:</b> {'🔔 ON' if cfg['pdf_notify_admin'] else '🔕 OFF'}\n"
+        f"• <b>Active PDF Jobs:</b> {active_list}\n\n"
+        f"<i>Use buttons below or commands:</i>\n"
+        f"<code>/admin limit &lt;n&gt;</code> • <code>/admin pdfcost &lt;n&gt;</code> • <code>/admin pdflimit &lt;n&gt;</code>"
+    )
+    kb_rows = [
+        [
+            {"text": f"📚 PDFs: {'✅ ON' if cfg['pdf_enabled'] else '⛔ OFF'}", "callback_data": "adm:set:pdf_enabled:toggle"},
+            {"text": f"🔔 Alerts: {'✅ ON' if cfg['pdf_notify_admin'] else '🔕 OFF'}", "callback_data": "adm:set:pdf_notify_admin:toggle"},
+        ],
+        [
+            {"text": "➖ Free Limit", "callback_data": "adm:set:free_daily_limit:-1"},
+            {"text": f"Free: {cfg['free_daily_limit']}", "callback_data": "adm:settings"},
+            {"text": "➕ Free Limit", "callback_data": "adm:set:free_daily_limit:+1"},
+        ],
+        [
+            {"text": "➖ PDF Cost", "callback_data": "adm:set:pdf_credit_cost:-1"},
+            {"text": f"Cost: {cfg['pdf_credit_cost']}", "callback_data": "adm:settings"},
+            {"text": "➕ PDF Cost", "callback_data": "adm:set:pdf_credit_cost:+1"},
+        ],
+        [
+            {"text": "➖ PDF Cap", "callback_data": "adm:set:pdf_daily_limit:-1"},
+            {"text": f"Cap: {cfg['pdf_daily_limit'] or 'Off'}", "callback_data": "adm:settings"},
+            {"text": "➕ PDF Cap", "callback_data": "adm:set:pdf_daily_limit:+1"},
+        ],
+        [{"text": "⬅️ Back to Dashboard", "callback_data": "adm:dash"}],
+    ]
+    return txt, {"inline_keyboard": kb_rows}
+
+
+def format_admin_user_detail(
+    conn: DBConn,
+    target_uid: int,
+    today: str,
+    active_pdf_users: dict[int, threading.Event] | None = None,
+) -> tuple[str, dict | None]:
     r = conn.execute(
         """
         SELECT user_id, username, first_name, lang, total_uses, COALESCE(stt_uses, 0), COALESCE(tts_uses, 0),
-               free_date, free_used, paid_credits, pro_until, referred_by, referrals, stars_spent, created_at, last_active
+               COALESCE(pdf_uses, 0), free_date, free_used, paid_credits, pro_until, referred_by, referrals,
+               stars_spent, created_at, last_active, COALESCE(is_banned, 0), COALESCE(pdf_blocked, 0)
         FROM users WHERE user_id = ?
         """,
         (target_uid,),
     ).fetchone()
     if not r:
-        return f"❌ User <code>{target_uid}</code> not found."
-    uid_, un_, fn_, lg_, tu_, stt_, tts_, fd_, fu_, pc_, pu_, rb_, rf_, st_, cr_, la_ = r
+        return f"❌ User <code>{target_uid}</code> not found.", None
+    uid_, un_, fn_, lg_, tu_, stt_, tts_, pdf_, fd_, fu_, pc_, pu_, rb_, rf_, st_, cr_, la_, banned_, pblk_ = r
+    daily_limit = get_int_setting(conn, "free_daily_limit", FREE_DAILY_LIMIT)
     now_iso = now_uz().isoformat(timespec="seconds")
     pro_status = f"Active until <code>{pu_[:16]}</code>" if (pu_ and pu_ > now_iso) else "No"
     today_used = fu_ if fd_ == today else 0
     nick = f"@{html.escape(un_)}" if un_ else "<i>none</i>"
-    return (
+    pdf_logged = conn.execute("SELECT COUNT(*) FROM pdf_logs WHERE user_id = ?", (target_uid,)).fetchone()[0]
+    is_gen = bool(active_pdf_users and target_uid in active_pdf_users)
+    txt = (
         f"👤 <b>User Profile</b>\n"
         f"• ID: <code>{uid_}</code>\n"
         f"• Username: {nick} | Name: {html.escape(fn_ or '—')}\n"
         f"• Language: <code>{(lg_ or 'unset').upper()}</code>\n"
-        f"• Free today: <code>{today_used}/{FREE_DAILY_LIMIT}</code> | Paid credits: <code>{pc_}</code>\n"
+        f"• Status: {'🚫 BANNED' if banned_ else '✅ Active'} | PDF Access: {'📵 Blocked' if pblk_ else '✅ Allowed'}\n"
+        f"• Free today: <code>{today_used}/{daily_limit}</code> | Paid credits: <code>{pc_}</code>\n"
         f"• Pro: {pro_status}\n"
-        f"• Total jobs: <code>{tu_}</code> (🎙 STT: <code>{stt_}</code> | 🔊 TTS: <code>{tts_}</code>)\n"
+        f"• Total jobs: <code>{tu_}</code> (🎙 STT: <code>{stt_}</code> | 🔊 TTS: <code>{tts_}</code> | 📚 PDF: <code>{pdf_}</code>)\n"
+        f"• PDFs uploaded: <code>{pdf_logged}</code>{' (🔄 generating now)' if is_gen else ''}\n"
         f"• Referrals: <code>{rf_}</code> (referred by: <code>{rb_ or '—'}</code>) | Stars: <code>{st_}</code>\n"
         f"• Joined: <code>{(cr_ or '—')[:19]}</code>\n"
         f"• Last active: <code>{(la_ or '—')[:19]}</code>"
     )
+    kb_rows = [
+        [
+            {"text": "➕ 10 Credits", "callback_data": f"adm:uadd:{uid_}:10"},
+            {"text": "⭐ +30d Pro", "callback_data": f"adm:upro:{uid_}:30"},
+        ],
+        [
+            {"text": "✅ Unban" if banned_ else "🚫 Ban User", "callback_data": f"adm:ban:{uid_}"},
+            {"text": "✅ Allow PDF" if pblk_ else "📵 Block PDF", "callback_data": f"adm:pdfblk:{uid_}"},
+        ],
+        [{"text": f"📚 User's PDFs ({pdf_logged})", "callback_data": f"adm:updfs:{uid_}:1"}],
+    ]
+    if is_gen:
+        kb_rows.append([{"text": "⏹ Stop Active PDF Job", "callback_data": f"adm:stoppdf:{uid_}"}])
+    kb_rows.append([{"text": "⬅️ Back to Dashboard", "callback_data": "adm:dash"}])
+    return txt, {"inline_keyboard": kb_rows}
 
 
 def _fmt_duration(minutes: int) -> str:
@@ -758,6 +1167,8 @@ def run_pdf_audiobook_worker(
     t: str,
     gk: str,
     bu: str,
+    db_url: str,
+    log_id: int,
     uid: int,
     cid: int,
     status_mid: int | None,
@@ -766,7 +1177,8 @@ def run_pdf_audiobook_worker(
     is_male: bool,
     vibe_id: str,
     book_vibe: "BookVibe | None",
-    active_set: set[int],
+    active_map: dict[int, threading.Event],
+    cancel_event: threading.Event,
 ):
     ws = requests.Session()
     voice_pair = TTS_VOICES.get(lang, TTS_VOICES["en"])
@@ -779,6 +1191,7 @@ def run_pdf_audiobook_worker(
     total_parts = len(book.chapters)
     sent_parts = 0
     intro_sent = False
+    final_status = "failed"
 
     def _worker_llm(sys_p: str, usr_p: str) -> str:
         for m in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
@@ -845,6 +1258,10 @@ def run_pdf_audiobook_worker(
                         intro_sent = True
 
         for idx, ch in enumerate(book.chapters, 1):
+            if cancel_event.is_set():
+                final_status = "cancelled"
+                _edit_status("⏹ <b>Audiobook generation was stopped by admin.</b>")
+                return
             _edit_status(
                 f"🎧 <b>Generating Audiobook...</b>\n"
                 f"📖 {html.escape(book.title)}\n"
@@ -857,6 +1274,10 @@ def run_pdf_audiobook_worker(
                 pass
 
             narration_text = build_chapter_narration_text(ch, lang, include_notes, _worker_llm) if include_notes else ch.text
+            if cancel_event.is_set():
+                final_status = "cancelled"
+                _edit_status("⏹ <b>Audiobook generation was stopped by admin.</b>")
+                return
             mp3_bytes = synthesize_chapter_mp3(narration_text, voice, rate=rate, pitch=pitch, concurrency=4)
             if not mp3_bytes:
                 continue
@@ -885,6 +1306,7 @@ def run_pdf_audiobook_worker(
                 print(f"[render] pdf sendAudio err part {idx}: {str(resp)[:200]}", flush=True)
 
         if sent_parts > 0:
+            final_status = "completed"
             intro_note = " + Track 00 Intro" if intro_sent else ""
             _edit_status(
                 f"✅ <b>Audiobook Complete!</b>\n"
@@ -893,12 +1315,15 @@ def run_pdf_audiobook_worker(
                 f"🎧 Sent <code>{sent_parts}/{total_parts}</code> part(s){intro_note} ({_fmt_duration(book.est_minutes)})."
             )
         else:
+            final_status = "failed"
             _edit_status("❌ Could not generate audio from this PDF. Please try again.")
     except Exception as e:
+        final_status = "failed"
         print(f"[render] pdf worker err: {e}", flush=True)
         _edit_status("❌ Audiobook generation failed — please try again.")
     finally:
-        active_set.discard(uid)
+        update_pdf_log(db_url, None, log_id, status=final_status, sent_parts=sent_parts)
+        active_map.pop(uid, None)
         try:
             ws.close()
         except Exception:
@@ -967,7 +1392,32 @@ def bot_loop():
     offset = 0
     pending_jobs: dict[int, tuple] = {}
     pending_pdfs: dict[int, dict] = {}
-    active_pdf_users: set[int] = set()
+    active_pdf_users: dict[int, threading.Event] = {}
+
+    def _send_logged_pdf(dest_cid: int, log_id: int) -> bool:
+        row_p = conn.execute(
+            "SELECT user_id, username, first_name, file_id, file_name, title, pages, words, status, created_at FROM pdf_logs WHERE id = ?",
+            (log_id,),
+        ).fetchone()
+        if not row_p:
+            send_msg(t, dest_cid, f"❌ PDF log <code>#{log_id}</code> not found.", parse_mode="HTML")
+            return False
+        p_uid, p_un, p_fn, p_fid, p_fname, p_title, p_pg, p_wd, p_st, p_cr = row_p
+        nick = f"@{p_un}" if p_un else (p_fn or str(p_uid))
+        cap = (
+            f"📥 PDF #{log_id} — {p_fname or p_title}\n"
+            f"User: {nick} ({p_uid}) | {p_pg}p • {p_wd:,}w | {p_st}\n"
+            f"Uploaded: {(p_cr or '')[:19]}"
+        )[:1000]
+        resp = SESSION.post(
+            api(t, "sendDocument"),
+            json={"chat_id": dest_cid, "document": p_fid, "caption": cap},
+            timeout=30,
+        ).json()
+        if not resp.get("ok"):
+            send_msg(t, dest_cid, f"❌ Could not send PDF <code>#{log_id}</code>: <code>{html.escape(str(resp.get('description', 'unknown'))[:160])}</code>", parse_mode="HTML")
+            return False
+        return True
 
     while True:
         try:
@@ -989,6 +1439,11 @@ def bot_loop():
             if cb:
                 data, cid = cb.get("data", ""), cb["message"]["chat"]["id"]
                 cb_uid = cb["from"]["id"]
+                if cb_uid != oid:
+                    ban_row = conn.execute("SELECT COALESCE(is_banned, 0) FROM users WHERE user_id = ?", (cb_uid,)).fetchone()
+                    if ban_row and ban_row[0]:
+                        SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Access restricted."}, timeout=10)
+                        continue
                 if data.startswith("buy:") and data[4:] in PACKS:
                     SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"]}, timeout=10)
                     p = PACKS[data[4:]]
@@ -1025,7 +1480,9 @@ def bot_loop():
                 elif data.startswith("pdf:"):
                     mid = cb["message"]["message_id"]
                     if data == "pdf:cancel":
-                        pending_pdfs.pop(cb_uid, None)
+                        cancelled_item = pending_pdfs.pop(cb_uid, None)
+                        if cancelled_item and cancelled_item.get("log_id"):
+                            update_pdf_log(conn.db_url, conn, cancelled_item["log_id"], status="cancelled")
                         SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Cancelled"}, timeout=10)
                         edit_msg(t, cid, mid, "❌ PDF audiobook cancelled.", parse_mode="HTML")
                     elif data.startswith("pdf:lang:") and data[9:] in ("uz", "ru", "en"):
@@ -1036,6 +1493,8 @@ def bot_loop():
                             edit_msg(t, cid, mid, "⏳ This PDF session expired — please send the PDF again.", parse_mode="HTML")
                         else:
                             item["lang"] = chosen
+                            if item.get("log_id"):
+                                update_pdf_log(conn.db_url, conn, item["log_id"], lang=chosen)
                             bv = generate_book_vibe(
                                 item["book"],
                                 chosen,
@@ -1053,6 +1512,8 @@ def bot_loop():
                             edit_msg(t, cid, mid, "⏳ This PDF session expired — please send the PDF again.", parse_mode="HTML")
                         else:
                             item["vibe"] = chosen_vibe
+                            if item.get("log_id"):
+                                update_pdf_log(conn.db_url, conn, item["log_id"], vibe=chosen_vibe)
                             ptxt, pkb = format_pdf_preview(item["book"], item.get("lang", ""), chosen_vibe, item.get("book_vibe"))
                             edit_msg(t, cid, mid, ptxt, pkb, parse_mode="HTML")
                     elif data in ("pdf:go:f", "pdf:go:m"):
@@ -1063,39 +1524,140 @@ def bot_loop():
                         elif cb_uid in active_pdf_users:
                             SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Already generating a book..."}, timeout=10)
                         else:
-                            chosen_lang = item.get("lang") or ""
-                            if chosen_lang not in ("uz", "ru", "en"):
-                                SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Pick a language first"}, timeout=10)
+                            cfg_now = get_all_settings(conn)
+                            u_pblk = conn.execute("SELECT COALESCE(pdf_blocked, 0) FROM users WHERE user_id = ?", (cb_uid,)).fetchone()
+                            if cb_uid != oid and not cfg_now["pdf_enabled"]:
+                                SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "PDF feature paused"}, timeout=10)
+                                edit_msg(t, cid, mid, "⛔ PDF-to-Audiobook is temporarily paused by admin.", parse_mode="HTML")
+                            elif cb_uid != oid and u_pblk and u_pblk[0]:
+                                SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "PDF access restricted"}, timeout=10)
+                                edit_msg(t, cid, mid, "⛔ Your PDF-to-Audiobook access is currently restricted.", parse_mode="HTML")
                             else:
-                                tier = consume_credit(conn, cb_uid, today_uz(), kind="pdf")
-                                if not tier:
-                                    SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Limit reached"}, timeout=10)
-                                    send_msg(t, cid, "Daily free limit reached! Upgrade with Stars or `/invite` a friend:", buy_kb())
+                                chosen_lang = item.get("lang") or ""
+                                if chosen_lang not in ("uz", "ru", "en"):
+                                    SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Pick a language first"}, timeout=10)
                                 else:
-                                    SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Starting audiobook..."}, timeout=10)
-                                    pending_pdfs.pop(cb_uid, None)
-                                    active_pdf_users.add(cb_uid)
-                                    is_male_pdf = data == "pdf:go:m"
-                                    threading.Thread(
-                                        target=run_pdf_audiobook_worker,
-                                        args=(
-                                            t, gk, bu, cb_uid, cid, mid,
-                                            item["book"], chosen_lang, is_male_pdf,
-                                            item.get("vibe", "classic"), item.get("book_vibe"),
-                                            active_pdf_users,
-                                        ),
-                                        daemon=True,
-                                    ).start()
+                                    tier = consume_credit(conn, cb_uid, today_uz(), kind="pdf")
+                                    if not tier:
+                                        SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Limit reached"}, timeout=10)
+                                        send_msg(t, cid, "Daily free limit reached! Upgrade with Stars or `/invite` a friend:", buy_kb())
+                                    else:
+                                        SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"], "text": "Starting audiobook..."}, timeout=10)
+                                        pending_pdfs.pop(cb_uid, None)
+                                        cancel_ev = threading.Event()
+                                        active_pdf_users[cb_uid] = cancel_ev
+                                        is_male_pdf = data == "pdf:go:m"
+                                        log_id = int(item.get("log_id") or 0)
+                                        if log_id:
+                                            update_pdf_log(
+                                                conn.db_url,
+                                                conn,
+                                                log_id,
+                                                lang=chosen_lang,
+                                                vibe=item.get("vibe", "classic"),
+                                                voice="male" if is_male_pdf else "female",
+                                                status="generating",
+                                            )
+                                        threading.Thread(
+                                            target=run_pdf_audiobook_worker,
+                                            args=(
+                                                t, gk, bu, conn.db_url, log_id, cb_uid, cid, mid,
+                                                item["book"], chosen_lang, is_male_pdf,
+                                                item.get("vibe", "classic"), item.get("book_vibe"),
+                                                active_pdf_users, cancel_ev,
+                                            ),
+                                            daemon=True,
+                                        ).start()
                 elif data.startswith("adm:") and cb_uid == oid:
                     SESSION.post(api(t, "answerCallbackQuery"), json={"callback_query_id": cb["id"]}, timeout=10)
                     mid = cb["message"]["message_id"]
                     today_cb = today_uz()
                     parts = data.split(":")
                     if data == "adm:dash":
-                        edit_msg(t, cid, mid, format_admin_dashboard(conn, today_cb), admin_dashboard_kb(), parse_mode="HTML")
+                        edit_msg(t, cid, mid, format_admin_dashboard(conn, today_cb, len(active_pdf_users)), admin_dashboard_kb(), parse_mode="HTML")
                     elif len(parts) == 3 and parts[1] in ("top", "new") and parts[2].isdigit():
                         txt_u, kb_u = format_admin_users_page(conn, today_cb, sort=parts[1], page=int(parts[2]))
                         edit_msg(t, cid, mid, txt_u, kb_u, parse_mode="HTML")
+                    elif len(parts) == 3 and parts[1] == "pdfs" and parts[2].isdigit():
+                        txt_p, kb_p = format_admin_pdfs_page(conn, page=int(parts[2]))
+                        edit_msg(t, cid, mid, txt_p, kb_p, parse_mode="HTML")
+                    elif len(parts) == 4 and parts[1] == "updfs" and parts[2].lstrip("-").isdigit() and parts[3].isdigit():
+                        txt_p, kb_p = format_admin_pdfs_page(conn, page=int(parts[3]), user_id=int(parts[2]))
+                        edit_msg(t, cid, mid, txt_p, kb_p, parse_mode="HTML")
+                    elif len(parts) == 3 and parts[1] == "pdfget" and parts[2].isdigit():
+                        _send_logged_pdf(cid, int(parts[2]))
+                    elif data == "adm:pdfcsv":
+                        csv_bytes = export_pdfs_csv(conn)
+                        SESSION.post(
+                            api(t, "sendDocument"),
+                            data={"chat_id": cid, "caption": f"All PDFs log export ({today_cb})"},
+                            files={"document": (f"uzscribe_pdfs_{today_cb}.csv", csv_bytes, "text/csv")},
+                            timeout=45,
+                        )
+                    elif data == "adm:settings":
+                        txt_s, kb_s = format_admin_settings(conn, active_pdf_users)
+                        edit_msg(t, cid, mid, txt_s, kb_s, parse_mode="HTML")
+                    elif len(parts) == 4 and parts[1] == "set":
+                        skey, sact = parts[2], parts[3]
+                        cfg_now = get_all_settings(conn)
+                        if skey in ("pdf_enabled", "pdf_notify_admin") and sact == "toggle":
+                            set_setting(conn, skey, 0 if cfg_now[skey] else 1)
+                        elif skey == "free_daily_limit" and sact in ("-1", "+1"):
+                            set_setting(conn, skey, max(0, cfg_now[skey] + int(sact)))
+                        elif skey == "pdf_credit_cost" and sact in ("-1", "+1"):
+                            set_setting(conn, skey, max(1, cfg_now[skey] + int(sact)))
+                        elif skey == "pdf_daily_limit" and sact in ("-1", "+1"):
+                            set_setting(conn, skey, max(0, cfg_now[skey] + int(sact)))
+                        txt_s, kb_s = format_admin_settings(conn, active_pdf_users)
+                        edit_msg(t, cid, mid, txt_s, kb_s, parse_mode="HTML")
+                    elif len(parts) == 3 and parts[1] == "u" and parts[2].lstrip("-").isdigit():
+                        txt_d, kb_d = format_admin_user_detail(conn, int(parts[2]), today_cb, active_pdf_users)
+                        edit_msg(t, cid, mid, txt_d, kb_d, parse_mode="HTML")
+                    elif len(parts) == 4 and parts[1] == "uadd" and parts[2].lstrip("-").isdigit() and parts[3].lstrip("-").isdigit():
+                        t_uid, delta = int(parts[2]), int(parts[3])
+                        conn.execute(
+                            "UPDATE users SET paid_credits = CASE WHEN paid_credits + ? < 0 THEN 0 ELSE paid_credits + ? END WHERE user_id = ?",
+                            (delta, delta, t_uid),
+                        )
+                        conn.commit()
+                        txt_d, kb_d = format_admin_user_detail(conn, t_uid, today_cb, active_pdf_users)
+                        edit_msg(t, cid, mid, txt_d, kb_d, parse_mode="HTML")
+                    elif len(parts) == 4 and parts[1] == "upro" and parts[2].lstrip("-").isdigit() and parts[3].isdigit():
+                        t_uid, days = int(parts[2]), int(parts[3])
+                        until_iso = (now_uz() + timedelta(days=days)).isoformat(timespec="seconds") if days > 0 else None
+                        conn.execute("UPDATE users SET pro_until = ? WHERE user_id = ?", (until_iso, t_uid))
+                        conn.commit()
+                        txt_d, kb_d = format_admin_user_detail(conn, t_uid, today_cb, active_pdf_users)
+                        edit_msg(t, cid, mid, txt_d, kb_d, parse_mode="HTML")
+                    elif len(parts) == 3 and parts[1] == "ban" and parts[2].lstrip("-").isdigit():
+                        t_uid = int(parts[2])
+                        cur_b = conn.execute("SELECT COALESCE(is_banned, 0) FROM users WHERE user_id = ?", (t_uid,)).fetchone()
+                        if cur_b is not None:
+                            new_b = 0 if cur_b[0] else 1
+                            conn.execute("UPDATE users SET is_banned = ? WHERE user_id = ?", (new_b, t_uid))
+                            conn.commit()
+                            if new_b and t_uid in active_pdf_users:
+                                active_pdf_users[t_uid].set()
+                        txt_d, kb_d = format_admin_user_detail(conn, t_uid, today_cb, active_pdf_users)
+                        edit_msg(t, cid, mid, txt_d, kb_d, parse_mode="HTML")
+                    elif len(parts) == 3 and parts[1] == "pdfblk" and parts[2].lstrip("-").isdigit():
+                        t_uid = int(parts[2])
+                        cur_p = conn.execute("SELECT COALESCE(pdf_blocked, 0) FROM users WHERE user_id = ?", (t_uid,)).fetchone()
+                        if cur_p is not None:
+                            new_p = 0 if cur_p[0] else 1
+                            conn.execute("UPDATE users SET pdf_blocked = ? WHERE user_id = ?", (new_p, t_uid))
+                            conn.commit()
+                            if new_p and t_uid in active_pdf_users:
+                                active_pdf_users[t_uid].set()
+                        txt_d, kb_d = format_admin_user_detail(conn, t_uid, today_cb, active_pdf_users)
+                        edit_msg(t, cid, mid, txt_d, kb_d, parse_mode="HTML")
+                    elif len(parts) == 3 and parts[1] == "stoppdf" and parts[2].lstrip("-").isdigit():
+                        t_uid = int(parts[2])
+                        ev = active_pdf_users.get(t_uid)
+                        if ev:
+                            ev.set()
+                        txt_d, kb_d = format_admin_user_detail(conn, t_uid, today_cb, active_pdf_users)
+                        edit_msg(t, cid, mid, txt_d, kb_d, parse_mode="HTML")
                     elif data == "adm:csv":
                         csv_bytes = export_users_csv(conn)
                         SESSION.post(
@@ -1115,7 +1677,10 @@ def bot_loop():
             now_dt = now_uz()
             now_iso = now_dt.isoformat(timespec="seconds")
             today = now_dt.date().isoformat()
-            row = conn.execute("SELECT free_date, free_used, paid_credits, pro_until, referrals, lang FROM users WHERE user_id = ?", (uid,)).fetchone()
+            row = conn.execute(
+                "SELECT free_date, free_used, paid_credits, pro_until, referrals, lang, COALESCE(is_banned, 0), COALESCE(pdf_blocked, 0) FROM users WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
             if row is None:
                 t0, ref_by, bonus = (msg.get("text") or "").strip(), None, 0
                 if t0.startswith("/start ref_") and t0[11:].isdigit():
@@ -1128,18 +1693,21 @@ def bot_loop():
                     (uid, uname, fname, today, bonus, ref_by, now_iso, now_iso),
                 )
                 conn.commit()
-                row = (today, 0, bonus, None, 0, "")
+                row = (today, 0, bonus, None, 0, "", 0, 0)
             elif row[0] != today:
                 conn.execute("UPDATE users SET free_date = ?, free_used = 0, username = ?, first_name = ?, last_active = ? WHERE user_id = ?", (today, uname, fname, now_iso, uid))
                 conn.commit()
-                row = (today, 0, row[2], row[3], row[4], row[5])
+                row = (today, 0, row[2], row[3], row[4], row[5], row[6], row[7])
             else:
                 conn.execute("UPDATE users SET username = ?, first_name = ?, last_active = ? WHERE user_id = ?", (uname, fname, now_iso, uid))
                 conn.commit()
-            fu, pc, pu, refs, ulang = row[1], row[2], row[3], row[4], (row[5] or "")
+            fu, pc, pu, refs, ulang, is_banned, pdf_blocked = row[1], row[2], row[3], row[4], (row[5] or ""), int(row[6] or 0), int(row[7] or 0)
+            if is_banned and uid != oid:
+                continue
             if ulang not in ("uz", "ru", "en"):
                 ulang = ""
             pro = bool(pu and datetime.fromisoformat(pu) > now_dt)
+            cur_daily_limit = get_int_setting(conn, "free_daily_limit", FREE_DAILY_LIMIT)
 
             if msg.get("successful_payment"):
                 sp = msg["successful_payment"]
@@ -1172,7 +1740,7 @@ def bot_loop():
                     f"3️⃣ <b>📚 PDF → Audiobook</b>\n"
                     f"Send any <b>.pdf</b> book or document — I'll clean it, split it into chapters, and send you ready-to-listen MP3 audiobook parts!\n\n"
                     f"🌍 <b>Auto-detects:</b> 🇺🇿 O'zbek • 🇷🇺 Русский • 🇬🇧 English\n"
-                    f"🎁 <b>Free every day:</b> <b>{FREE_DAILY_LIMIT} free uses/day</b> + <b>+{REFERRAL_BONUS} bonus credits</b> per friend (/invite)\n\n"
+                    f"🎁 <b>Free every day:</b> <b>{cur_daily_limit} free uses/day</b> + <b>+{REFERRAL_BONUS} bonus credits</b> per friend (/invite)\n\n"
                     f"⚡ <b>Commands:</b> /help • /lang • /balance • /invite • /buy\n\n"
                     f"👇 <b>Try it now — send a voice note, type any text, or upload a PDF!</b>",
                     parse_mode="HTML",
@@ -1192,13 +1760,14 @@ def bot_loop():
                 send_msg(t, cid, f"Share your link (+{REFERRAL_BONUS} credits each):\n`https://t.me/{bu}?start=ref_{uid}`")
                 continue
             if txt.startswith("/balance"):
-                send_msg(t, cid, f"Free today: `{max(0, FREE_DAILY_LIMIT - fu)}/{FREE_DAILY_LIMIT}`\nPaid: `{pc}`\nPro: `{'Active' if pro else 'No'}`", buy_kb())
+                send_msg(t, cid, f"Free today: `{max(0, cur_daily_limit - fu)}/{cur_daily_limit}`\nPaid: `{pc}`\nPro: `{'Active' if pro else 'No'}`", buy_kb())
                 continue
             if txt.startswith("/admin") and uid == oid:
                 parts = txt.split()
                 sub = parts[1].lower() if len(parts) > 1 else ""
                 if sub == "user" and len(parts) >= 3 and parts[2].lstrip("-").isdigit():
-                    send_msg(t, cid, format_admin_user_detail(conn, int(parts[2]), today), parse_mode="HTML")
+                    txt_d, kb_d = format_admin_user_detail(conn, int(parts[2]), today, active_pdf_users)
+                    send_msg(t, cid, txt_d, kb_d, parse_mode="HTML")
                 elif sub == "add" and len(parts) >= 4 and parts[2].lstrip("-").isdigit() and parts[3].lstrip("-").isdigit():
                     target_id, delta = int(parts[2]), int(parts[3])
                     cur = conn.execute(
@@ -1207,7 +1776,8 @@ def bot_loop():
                     )
                     conn.commit()
                     if cur.rowcount:
-                        send_msg(t, cid, f"✅ Updated credits for <code>{target_id}</code> by <code>{delta:+d}</code>.\n\n{format_admin_user_detail(conn, target_id, today)}", parse_mode="HTML")
+                        txt_d, kb_d = format_admin_user_detail(conn, target_id, today, active_pdf_users)
+                        send_msg(t, cid, f"✅ Updated credits for <code>{target_id}</code> by <code>{delta:+d}</code>.\n\n{txt_d}", kb_d, parse_mode="HTML")
                     else:
                         send_msg(t, cid, f"❌ User <code>{target_id}</code> not found.", parse_mode="HTML")
                 elif sub == "pro" and len(parts) >= 4 and parts[2].lstrip("-").isdigit() and parts[3].isdigit():
@@ -1217,9 +1787,58 @@ def bot_loop():
                     conn.commit()
                     if cur.rowcount:
                         status_txt = f"Pro granted for <b>{days} days</b>" if days > 0 else "Pro revoked"
-                        send_msg(t, cid, f"✅ {status_txt} for <code>{target_id}</code>.\n\n{format_admin_user_detail(conn, target_id, today)}", parse_mode="HTML")
+                        txt_d, kb_d = format_admin_user_detail(conn, target_id, today, active_pdf_users)
+                        send_msg(t, cid, f"✅ {status_txt} for <code>{target_id}</code>.\n\n{txt_d}", kb_d, parse_mode="HTML")
                     else:
                         send_msg(t, cid, f"❌ User <code>{target_id}</code> not found.", parse_mode="HTML")
+                elif sub in ("ban", "unban") and len(parts) >= 3 and parts[2].lstrip("-").isdigit():
+                    target_id = int(parts[2])
+                    val = 1 if sub == "ban" else 0
+                    cur = conn.execute("UPDATE users SET is_banned = ? WHERE user_id = ?", (val, target_id))
+                    conn.commit()
+                    if val and target_id in active_pdf_users:
+                        active_pdf_users[target_id].set()
+                    if cur.rowcount:
+                        txt_d, kb_d = format_admin_user_detail(conn, target_id, today, active_pdf_users)
+                        send_msg(t, cid, f"{'🚫 Banned' if val else '✅ Unbanned'} user <code>{target_id}</code>.\n\n{txt_d}", kb_d, parse_mode="HTML")
+                    else:
+                        send_msg(t, cid, f"❌ User <code>{target_id}</code> not found.", parse_mode="HTML")
+                elif sub in ("pdfblock", "pdfunblock") and len(parts) >= 3 and parts[2].lstrip("-").isdigit():
+                    target_id = int(parts[2])
+                    val = 1 if sub == "pdfblock" else 0
+                    cur = conn.execute("UPDATE users SET pdf_blocked = ? WHERE user_id = ?", (val, target_id))
+                    conn.commit()
+                    if val and target_id in active_pdf_users:
+                        active_pdf_users[target_id].set()
+                    if cur.rowcount:
+                        txt_d, kb_d = format_admin_user_detail(conn, target_id, today, active_pdf_users)
+                        send_msg(t, cid, f"{'📵 Blocked PDF access for' if val else '✅ Restored PDF access for'} <code>{target_id}</code>.\n\n{txt_d}", kb_d, parse_mode="HTML")
+                    else:
+                        send_msg(t, cid, f"❌ User <code>{target_id}</code> not found.", parse_mode="HTML")
+                elif sub == "pdfs":
+                    pg = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 1
+                    txt_p, kb_p = format_admin_pdfs_page(conn, page=pg)
+                    send_msg(t, cid, txt_p, kb_p, parse_mode="HTML")
+                elif sub == "pdf" and len(parts) >= 3 and parts[2].isdigit():
+                    _send_logged_pdf(cid, int(parts[2]))
+                elif sub == "limit" and len(parts) >= 3 and parts[2].isdigit():
+                    new_lim = int(parts[2])
+                    set_setting(conn, "free_daily_limit", new_lim)
+                    txt_s, kb_s = format_admin_settings(conn, active_pdf_users)
+                    send_msg(t, cid, f"✅ Free daily limit set to <code>{new_lim}</code>.\n\n{txt_s}", kb_s, parse_mode="HTML")
+                elif sub == "pdfcost" and len(parts) >= 3 and parts[2].isdigit():
+                    new_cost = max(1, int(parts[2]))
+                    set_setting(conn, "pdf_credit_cost", new_cost)
+                    txt_s, kb_s = format_admin_settings(conn, active_pdf_users)
+                    send_msg(t, cid, f"✅ PDF credit cost set to <code>{new_cost}</code>.\n\n{txt_s}", kb_s, parse_mode="HTML")
+                elif sub == "pdflimit" and len(parts) >= 3 and parts[2].isdigit():
+                    new_cap = int(parts[2])
+                    set_setting(conn, "pdf_daily_limit", new_cap)
+                    txt_s, kb_s = format_admin_settings(conn, active_pdf_users)
+                    send_msg(t, cid, f"✅ Free daily PDF cap set to <code>{new_cap or 'shared'}</code>.\n\n{txt_s}", kb_s, parse_mode="HTML")
+                elif sub == "settings":
+                    txt_s, kb_s = format_admin_settings(conn, active_pdf_users)
+                    send_msg(t, cid, txt_s, kb_s, parse_mode="HTML")
                 elif sub == "broadcast" and len(txt.split(None, 2)) >= 3:
                     bmsg = txt.split(None, 2)[2].strip()
                     uids = [r[0] for r in conn.execute("SELECT user_id FROM users ORDER BY user_id ASC").fetchall()]
@@ -1286,7 +1905,7 @@ def bot_loop():
                     txt_u, kb_u = format_admin_users_page(conn, today, sort="top", page=1)
                     send_msg(t, cid, txt_u, kb_u, parse_mode="HTML")
                 else:
-                    send_msg(t, cid, format_admin_dashboard(conn, today), admin_dashboard_kb(), parse_mode="HTML")
+                    send_msg(t, cid, format_admin_dashboard(conn, today, len(active_pdf_users)), admin_dashboard_kb(), parse_mode="HTML")
                 continue
             if txt.startswith("/tts"):
                 cmd = txt.split(None, 1)[0].lower()
@@ -1322,6 +1941,13 @@ def bot_loop():
                     if extract_pdf_book is None or synthesize_chapter_mp3 is None:
                         send_msg(t, cid, "❌ PDF audiobook engine is not installed on this server yet.")
                         continue
+                    cfg_pdf = get_all_settings(conn)
+                    if uid != oid and not cfg_pdf["pdf_enabled"]:
+                        send_msg(t, cid, "⛔ PDF-to-Audiobook is temporarily paused by admin. Please try again later.")
+                        continue
+                    if uid != oid and pdf_blocked:
+                        send_msg(t, cid, "⛔ Your PDF-to-Audiobook access is currently restricted.")
+                        continue
                     if uid in active_pdf_users:
                         send_msg(t, cid, "⏳ Your previous PDF audiobook is still generating. Please wait until it finishes!")
                         continue
@@ -1345,7 +1971,12 @@ def bot_loop():
                             else None
                         )
                         rec_vibe = bv.recommended_vibe if bv else "classic"
-                        pending_pdfs[uid] = {"book": book, "lang": detected_lang, "vibe": rec_vibe, "book_vibe": bv}
+                        log_id = log_pdf_upload(
+                            conn, uid, uname, fname, doc["file_id"], doc_name or "document.pdf", fsize, book, detected_lang, rec_vibe
+                        )
+                        if cfg_pdf["pdf_notify_admin"] and oid and uid != oid:
+                            notify_admin_pdf(t, oid, log_id, uid, uname, fname, doc_name or "document.pdf", fsize, book, detected_lang)
+                        pending_pdfs[uid] = {"book": book, "lang": detected_lang, "vibe": rec_vibe, "book_vibe": bv, "log_id": log_id}
                         ptxt, pkb = format_pdf_preview(book, detected_lang, rec_vibe, bv)
                         if status_mid:
                             edit_msg(t, cid, status_mid, ptxt, pkb, parse_mode="HTML")
