@@ -754,6 +754,7 @@ def synth_tts_audio(text: str, lang: str = "uz", male: bool = False) -> tuple[by
 def admin_dashboard_kb() -> dict:
     return {
         "inline_keyboard": [
+            [{"text": "📣 Send Post (Any Media)", "callback_data": "adm:post"}],
             [{"text": "🏆 Top Users", "callback_data": "adm:top:1"}, {"text": "🆕 Newest Users", "callback_data": "adm:new:1"}],
             [{"text": "📚 PDFs Log", "callback_data": "adm:pdfs:1"}, {"text": "⚙️ Limits & Controls", "callback_data": "adm:settings"}],
             [{"text": "📥 Users CSV", "callback_data": "adm:csv"}, {"text": "📥 PDFs CSV", "callback_data": "adm:pdfcsv"}],
@@ -1410,6 +1411,38 @@ def bot_loop():
     pending_jobs: dict[int, tuple] = {}
     pending_pdfs: dict[int, dict] = {}
     active_pdf_users: dict[int, threading.Event] = {}
+    admin_post_state: dict[str, object] = {"waiting": False, "chat_id": 0, "message_id": 0, "sending": False}
+
+    def _run_copy_broadcast(admin_cid: int, src_cid: int, src_mid: int, uids: list[int]):
+        bs = requests.Session()
+        ok_cnt, fail_cnt = 0, 0
+        try:
+            for target_id in uids:
+                try:
+                    resp = bs.post(
+                        api(t, "copyMessage"),
+                        json={"chat_id": target_id, "from_chat_id": src_cid, "message_id": src_mid},
+                        timeout=20,
+                    ).json()
+                    if resp.get("ok"):
+                        ok_cnt += 1
+                    else:
+                        fail_cnt += 1
+                except Exception:
+                    fail_cnt += 1
+                time.sleep(0.04)
+        finally:
+            admin_post_state["sending"] = False
+            try:
+                bs.close()
+            except Exception:
+                pass
+            send_msg(
+                t,
+                admin_cid,
+                f"📣 <b>Post Broadcast Complete!</b>\n• Delivered: <code>{ok_cnt}</code>\n• Failed/blocked: <code>{fail_cnt}</code>",
+                parse_mode="HTML",
+            )
 
     def _send_logged_pdf(dest_cid: int, log_id: int) -> bool:
         row_p = conn.execute(
@@ -1659,6 +1692,47 @@ def bot_loop():
                         parts = data.split(":")
                         if data == "adm:dash":
                             edit_msg(t, cid, mid, format_admin_dashboard(conn, today_cb, len(active_pdf_users)), admin_dashboard_kb(), parse_mode="HTML")
+                        elif data == "adm:post":
+                            if admin_post_state.get("sending"):
+                                edit_msg(t, cid, mid, "⏳ A post broadcast is already running. Please wait for it to finish.", {"inline_keyboard": [[{"text": "⬅️ Dashboard", "callback_data": "adm:dash"}]]}, parse_mode="HTML")
+                            else:
+                                admin_post_state["waiting"] = True
+                                admin_post_state["chat_id"] = 0
+                                admin_post_state["message_id"] = 0
+                                edit_msg(
+                                    t,
+                                    cid,
+                                    mid,
+                                    "📣 <b>Send Post Mode</b>\n\n"
+                                    "Now <b>send or forward</b> the post you want to broadcast to all users.\n"
+                                    "<i>Supports text, audio, voice, photo, video, documents, or anything else!</i>",
+                                    {"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "adm:postcancel"}]]},
+                                    parse_mode="HTML",
+                                )
+                        elif data == "adm:postcancel":
+                            admin_post_state["waiting"] = False
+                            admin_post_state["chat_id"] = 0
+                            admin_post_state["message_id"] = 0
+                            edit_msg(t, cid, mid, "❌ Post broadcast cancelled.", {"inline_keyboard": [[{"text": "⬅️ Back to Dashboard", "callback_data": "adm:dash"}]]}, parse_mode="HTML")
+                        elif data == "adm:postgo":
+                            src_cid = int(admin_post_state.get("chat_id") or 0)
+                            src_mid = int(admin_post_state.get("message_id") or 0)
+                            if admin_post_state.get("sending"):
+                                edit_msg(t, cid, mid, "⏳ Broadcast already in progress...", parse_mode="HTML")
+                            elif not src_cid or not src_mid:
+                                edit_msg(t, cid, mid, "⏳ Post expired — tap <b>📣 Send Post</b> again.", {"inline_keyboard": [[{"text": "📣 Send Post", "callback_data": "adm:post"}]]}, parse_mode="HTML")
+                            else:
+                                uids = [r[0] for r in conn.execute("SELECT user_id FROM users WHERE COALESCE(is_banned, 0) = 0 ORDER BY user_id ASC").fetchall()]
+                                admin_post_state["waiting"] = False
+                                admin_post_state["chat_id"] = 0
+                                admin_post_state["message_id"] = 0
+                                admin_post_state["sending"] = True
+                                edit_msg(t, cid, mid, f"🚀 <b>Sending post to <code>{len(uids)}</code> users...</b>\nI'll report the final count once done.", parse_mode="HTML")
+                                threading.Thread(
+                                    target=_run_copy_broadcast,
+                                    args=(cid, src_cid, src_mid, uids),
+                                    daemon=True,
+                                ).start()
                         elif len(parts) == 3 and parts[1] in ("top", "new") and parts[2].isdigit():
                             txt_u, kb_u = format_admin_users_page(conn, today_cb, sort=parts[1], page=int(parts[2]))
                             edit_msg(t, cid, mid, txt_u, kb_u, parse_mode="HTML")
@@ -1808,6 +1882,26 @@ def bot_loop():
                     continue
 
                 txt = (msg.get("text") or "").strip()
+                if uid == oid and admin_post_state.get("waiting") and not txt.startswith("/admin"):
+                    admin_post_state["waiting"] = False
+                    admin_post_state["chat_id"] = cid
+                    admin_post_state["message_id"] = msg["message_id"]
+                    total_targets = conn.execute("SELECT COUNT(*) FROM users WHERE COALESCE(is_banned, 0) = 0").fetchone()[0]
+                    send_msg(
+                        t,
+                        cid,
+                        f"✅ <b>Post captured!</b>\n\n"
+                        f"Ready to send this exact post (without any forwarded tag) to <b><code>{total_targets}</code> active users</b>.\n"
+                        f"Tap <b>Send Now</b> to broadcast:",
+                        {
+                            "inline_keyboard": [
+                                [{"text": f"🚀 Send Now to {total_targets} Users", "callback_data": "adm:postgo"}],
+                                [{"text": "🔄 Pick Different Post", "callback_data": "adm:post"}, {"text": "❌ Cancel", "callback_data": "adm:postcancel"}],
+                            ]
+                        },
+                        parse_mode="HTML",
+                    )
+                    continue
                 if txt.startswith("/start"):
                     send_msg(
                         t, cid,
@@ -1923,6 +2017,22 @@ def bot_loop():
                     elif sub == "settings":
                         txt_s, kb_s = format_admin_settings(conn, active_pdf_users)
                         send_msg(t, cid, txt_s, kb_s, parse_mode="HTML")
+                    elif sub == "post":
+                        if admin_post_state.get("sending"):
+                            send_msg(t, cid, "⏳ A post broadcast is already running. Please wait for it to finish.", parse_mode="HTML")
+                        else:
+                            admin_post_state["waiting"] = True
+                            admin_post_state["chat_id"] = 0
+                            admin_post_state["message_id"] = 0
+                            send_msg(
+                                t,
+                                cid,
+                                "📣 <b>Send Post Mode</b>\n\n"
+                                "Now <b>send or forward</b> the post you want to broadcast to all users.\n"
+                                "<i>Supports text, audio, voice, photo, video, documents, or anything else!</i>",
+                                {"inline_keyboard": [[{"text": "❌ Cancel", "callback_data": "adm:postcancel"}]]},
+                                parse_mode="HTML",
+                            )
                     elif sub in ("promo", "promo_test") and len(parts) >= 4 and parts[3].isdigit() and "|" in txt:
                         promo_id = re.sub(r"[^A-Za-z0-9_-]+", "", parts[2])[:40] or "gift"
                         credits = int(parts[3])
